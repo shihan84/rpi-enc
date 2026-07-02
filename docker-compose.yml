@@ -1,0 +1,29 @@
+version: '3.8'
+
+services:
+  app:
+    image: ghcr.io/shihan84/rpi-enc:latest
+    container_name: rpi-enc
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+      - "4455:4455"
+    environment:
+      - NODE_ENV=production
+      - OBS_WEBSOCKET_PASSWORD=${OBS_WS_PASSWORD:-playout2024}
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - /tmp/.X11-unix:/tmp/.X11-unix
+    devices:
+      - /dev/dri:/dev/dri
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

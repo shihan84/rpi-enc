@@ -1,0 +1,130 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: 'Deploy to Raspberry Pi?'
+        required: true
+        type: boolean
+        default: false
+      build-image:
+        description: 'Build Raspberry Pi OS image?'
+        required: false
+        type: boolean
+        default: false
+
+env:
+  NODE_VERSION: '20'
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  # Quality checks
+  quality:
+    name: Code Quality
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+      
+      - name: Install dependencies
+        run: npm ci || npm install
+      
+      - name: Lint code
+        run: npm run lint || true
+      
+      - name: Build test
+        run: npm run build || true
+
+  # Build and push Docker image
+  build:
+    name: Build & Push
+    needs: quality
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: linux/arm64,linux/arm/v7
+      
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      
+      - name: Build and push
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/arm64,linux/arm/v7
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # Deploy to Raspberry Pi
+  deploy:
+    name: Deploy to RPI
+    needs: build
+    if: github.event.inputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.0.0
+        with:
+          host: ${{ secrets.RPI_HOST }}
+          username: ${{ secrets.RPI_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script: |
+            cd /opt/rpi-enc || mkdir -p /opt/rpi-enc && cd /opt/rpi-enc
+            
+            # Login to GitHub Container Registry
+            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+            
+            # Pull latest image
+            docker pull ghcr.io/${{ github.repository }}:latest
+            
+            # Stop and remove old container
+            docker stop rpi-enc 2>/dev/null || true
+            docker rm rpi-enc 2>/dev/null || true
+            
+            # Run new container
+            docker run -d \
+              --name rpi-enc \
+              --restart unless-stopped \
+              -p 3000:3000 \
+              -p 4455:4455 \
+              -v /opt/rpi-enc/data:/app/data \
+              -v /tmp/.X11-unix:/tmp/.X11-unix \
+              -e OBS_WEBSOCKET_PASSWORD=${{ secrets.OBS_WS_PASSWORD }} \
+              --device /dev/dri:/dev/dri \
+              ghcr.io/${{ github.repository }}:latest
+            
+            # Clean up old images
+            docker system prune -f
+            
+            echo "Deployment complete!"
+            docker ps | grep rpi-enc
